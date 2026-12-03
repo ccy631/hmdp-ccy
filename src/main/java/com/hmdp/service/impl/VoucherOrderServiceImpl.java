@@ -2,6 +2,7 @@ package com.hmdp.service.impl;
 
 import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.hmdp.config.KafkaConfig;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.VoucherOrder;
 import com.hmdp.mapper.VoucherOrderMapper;
@@ -25,6 +26,7 @@ import org.springframework.transaction.annotation.Transactional;
 import javax.annotation.Resource;
 import java.time.LocalDateTime;
 import java.util.Collections;
+import java.util.concurrent.TimeUnit;
 
 @Service
 @Slf4j
@@ -49,7 +51,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Resource
     private IVoucherOrderService proxy;
 
-    private static final String TOPIC_SECKILL_ORDERS = "seckill-orders";
+    private static final String TOPIC_SECKILL_ORDERS = KafkaConfig.SECKILL_ORDER_TOPIC;
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
 
     static {
@@ -75,7 +77,7 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         );
         int r = result.intValue();
         if (r != 0) {
-            return Result.fail(r ==1 ? "库存不足" : "不能重复下单");
+            return Result.fail(r == 1 ? "库存不足" : "不能重复下单");
         }
 
         // 2. 封装订单对象并转为 JSON 字符串（使用黑马点评自带的 Hutool JSONUtil）
@@ -86,18 +88,23 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         String orderJson = JSONUtil.toJsonStr(voucherOrder);
 
         // 3. 【关键修复3】发送消息到 Kafka（以 userId 为 Key 保证同一用户的消息进同一分区）
-        kafkaTemplate.send(TOPIC_SECKILL_ORDERS, userId.toString(), orderJson)
-                .addCallback(
-                        sendResult -> log.info("秒杀订单发送 Kafka 成功，orderId={}", orderId),
-                        ex -> {
-                            log.error("秒杀订单发送 Kafka 失败，回滚 Redis 预扣库存，orderId={}", orderId, ex);
-                            // 发送失败时补偿回滚 Redis 库存和购买集合
-                            stringRedisTemplate.opsForValue().increment("seckill:stock:" + voucherId);
-                            stringRedisTemplate.opsForSet().remove("seckill:order:" + voucherId, userId.toString());
-                        }
-                );
+        try {
+            kafkaTemplate.send(TOPIC_SECKILL_ORDERS, userId.toString(), orderJson)
+                    .get(3, TimeUnit.SECONDS);
+            log.info("秒杀订单发送 Kafka 成功, orderId={}", orderId);
+        } catch (Exception ex) {
+            log.error("秒杀订单发送 Kafka 失败,回滚Redis 预扣库存，orderId={}", orderId, ex);
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            //补偿回滚Redis库存和一人一单集合
+            stringRedisTemplate.opsForValue().increment("seckill:stock:" + voucherId);
+            stringRedisTemplate.opsForSet().remove("seckill:orders:" + voucherId, userId.toString());
+            return Result.fail("系统繁忙，下单失败，请稍后重试");
+        }
 
-        // 4. 立即返回订单 ID
+
+        // 4. 确认消息发进Kafka后， 再返回订单 ID
         return Result.ok(orderId);
     }
 
@@ -124,19 +131,22 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     /**
      * 3. Redisson 分布式锁兜底保护
      */
-    private void handleVoucherOrder(VoucherOrder voucherOrder) {
+    private void handleVoucherOrder(VoucherOrder voucherOrder) throws InterruptedException {
         Long userId = voucherOrder.getUserId();
-        RLock redisLock = redissonClient.getLock("lock:order:" + userId);
-        boolean isLock = redisLock.tryLock();
+        Long voucherId = voucherOrder.getVoucherId();
+        RLock redisLock = redissonClient.getLock("lock:order:" + userId + ":" + voucherId);
+        boolean isLock = redisLock.tryLock(1, TimeUnit.SECONDS);
         if (!isLock) {
-            log.error("不允许重复下单, userId={}", userId);
-            return;
+            log.error("不允许重复下单, userId={}, voucherId={}", userId, voucherId);
+            throw new RuntimeException("获取订单分布式锁失败");
         }
         try {
             // 通过注入的代理对象调用事务方法，确保 @Transactional 生效
             proxy.createVoucherOrder(voucherOrder);
         } finally {
-            redisLock.unlock();
+            if(redisLock.isHeldByCurrentThread()){
+                redisLock.unlock();
+            }
         }
     }
 
@@ -180,6 +190,16 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         Long userId = UserHolder.getUser().getId();
         // 1. 查询订单是否存在且属于当前用户
         VoucherOrder order = getById(orderId);
+        //简单兜底
+        for(int i = 0;i < 2 && order == null;i++){
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            order = getById(orderId);
+        }
         if (order == null || !order.getUserId().equals(userId)) {
             return Result.fail("订单不存在！");
         }
@@ -201,5 +221,19 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         }
 
         return Result.ok("支付成功！");
+    }
+
+    @Override
+    public Result queryOrderById(Long orderId) {
+        Long userId = UserHolder.getUser().getId();
+        VoucherOrder order = getById(orderId);
+        if (order == null) {
+            // Kafka 异步落库可能存在短暂延迟，返回 success=true 且 data=null 供前端继续轮询
+            return Result.ok();
+        }
+        if (!order.getUserId().equals(userId)) {
+            return Result.fail("无权查看该订单！");
+        }
+        return Result.ok(order);
     }
 }

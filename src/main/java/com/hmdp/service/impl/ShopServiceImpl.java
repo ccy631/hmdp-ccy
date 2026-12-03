@@ -6,6 +6,7 @@ import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import com.github.benmanes.caffeine.cache.Cache;
+import com.hmdp.config.KafkaConfig;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.Shop;
 import com.hmdp.mapper.ShopMapper;
@@ -14,7 +15,9 @@ import com.hmdp.utils.CacheClient;
 import com.hmdp.utils.RedisData;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -50,7 +53,7 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
     @Resource
     private KafkaTemplate<String, String> kafkaTemplate;
 
-    private static final String CACHE_DELETE_TOPIC = "shop-cache-delete-topic";
+    private static final String CACHE_DELETE_TOPIC = KafkaConfig.CACHE_DELETE_TOPIC;
 
     @Override
     public Result queryById(Long id) {
@@ -165,5 +168,19 @@ public class ShopServiceImpl extends ServiceImpl<ShopMapper, Shop> implements IS
         }
 
         return Result.ok();
+    }
+
+    @KafkaListener(topics = KafkaConfig.CACHE_DELETE_TOPIC, groupId = "shop-cache-delete-group")
+    public void handleCacheDeleteCompensation(String shopIdStr, Acknowledgment ack) {
+        try {
+            Long id = Long.valueOf(shopIdStr);
+            shopLocalCache.invalidate(id);
+            stringRedisTemplate.delete(CACHE_SHOP_KEY + id);
+            ack.acknowledge();
+            log.info("Kafka 缓存删除补偿成功，shopId={}", id);
+        } catch (Exception e) {
+            log.error("Kafka 缓存删除补偿失败，shopId={}", shopIdStr, e);
+            throw new RuntimeException("缓存删除补偿异常，触发重试", e);
+        }
     }
 }

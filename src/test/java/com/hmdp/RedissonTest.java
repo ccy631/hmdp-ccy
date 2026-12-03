@@ -14,7 +14,6 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class RedissonTest {
-}
 
     @Test
     public void testRedissonLockAcquireAndRelease() throws InterruptedException {

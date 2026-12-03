@@ -18,7 +18,7 @@ import java.util.function.Function;
 
 import static com.hmdp.service.impl.ShopServiceImpl.CACHE_REBUILDE_EXECUTOR;
 import static com.hmdp.utils.RedisConstants.CACHE_NULL_TTL;
-import static com.hmdp.utils.RedisConstants.CACHE_SHOP_KEY;
+import static com.hmdp.utils.RedisConstants.LOCK_SHOP_KEY;
 
 @Slf4j
 @Component
@@ -45,15 +45,15 @@ public class CacheClient {
     }
 
     public <R,ID> R queryWithPassThrough(String keyprefix,ID id, Class<R> type, Function<ID, R> dbFallback,Long time, TimeUnit unit) {
-        String key = CACHE_SHOP_KEY + id;
+        String key = keyprefix + id;
 
         String shopJson = stringRedisTemplate.opsForValue().get(key);
 
         if(StrUtil.isNotBlank(shopJson)) {
-            return JSONUtil.toBean(JSONUtil.toJsonStr(dbFallback.apply(id)), type);
+            return JSONUtil.toBean(shopJson, type);
         }
 
-        if(shopJson == null){
+        if(shopJson != null){
             return null;
         }
 
@@ -62,7 +62,7 @@ public class CacheClient {
 
         //不存在，返回错误
         if(r == null){
-            //将空值写入数据库
+            //将空值写入redis，防止缓存穿透
             stringRedisTemplate.opsForValue().set(key,"" ,CACHE_NULL_TTL,TimeUnit.MINUTES);
             return null;
         }
@@ -74,29 +74,31 @@ public class CacheClient {
     }
 
     public <R, ID> R queryWithLogicalExpire(String keyPrefix, ID id, Class<R> type, Function<ID, R> dbFallback, Long time, TimeUnit unit) {
-        String key = CACHE_SHOP_KEY + id;
+        String key = keyPrefix + id;
         //1.从redis查询商铺缓存
         String shopJson = stringRedisTemplate.opsForValue().get(key);
         //2.判断是否存在
         if(StrUtil.isBlank(shopJson)){
-            //3.存在，直接返回
+            //3.不存在，直接返回
             return null;
         }
 
         //4.命中，需要先把json反序列化为对象
         RedisData redisdata = JSONUtil.toBean(shopJson, RedisData.class);
-        R r = JSONUtil.toBean(JSONUtil.toJsonStr(redisdata), type);
+        Object rawData = redisdata.getData();
+        R r = rawData == null ? null : JSONUtil.toBean((JSONObject) rawData, type);
         LocalDateTime expireTime = redisdata.getExpireTime();
 
         //5.判断是否过期
-        if(expireTime.isAfter(LocalDateTime.now())){
+        if(expireTime != null && expireTime.isAfter(LocalDateTime.now())){
             //5.1未过期
             return r;
         }
+
         //已过期，需要缓存重建
         //6.实现缓存重建
         //6.1获取互斥锁
-        String lockKey = CACHE_SHOP_KEY + id;
+        String lockKey = LOCK_SHOP_KEY + id;
         boolean islock = tryLock(lockKey);
         //6.2判断是否获取锁成功
         if(islock){

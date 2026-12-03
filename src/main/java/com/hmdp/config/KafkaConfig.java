@@ -9,7 +9,7 @@ import org.springframework.kafka.config.TopicBuilder;
 public class KafkaConfig {
 
     public static final String SECKILL_ORDER_TOPIC = "hmdp.seckill.orders";
-    public static final String CACHE_REBUILD_TOPIC = "hmdp.cache.rebuild";
+    public static final String CACHE_DELETE_TOPIC = "hmdp.cache.delete";
 
     @Bean
     public NewTopic seckillOrderTopic() {
@@ -20,8 +20,8 @@ public class KafkaConfig {
     }
 
     @Bean
-    public NewTopic cacheRebuildTopic() {
-        return TopicBuilder.name(CACHE_REBUILD_TOPIC)
+    public NewTopic cacheDeleteTopic() {
+        return TopicBuilder.name(CACHE_DELETE_TOPIC)
                 .partitions(3)
                 .replicas(1)
                 .build();
